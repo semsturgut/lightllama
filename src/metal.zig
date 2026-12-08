@@ -117,6 +117,12 @@ const QsaSparseSplitParams = extern struct { n_head: u32, n_head_kv: u32, head_d
 /// Q8_0 packed KV cache bytes per token per QSA layer:
 /// Each head stores [half scales[head_dim/32]] (16 B) + [int8 qs[head_dim]] (256 B) = 272 B (16-byte aligned).
 /// For n_head_kv=2, head_dim=256: 544 bytes/tok (46.9% smaller than 1024 B FP16, and divisible by 2 for u16 copy!).
+/// KV ring paging: when max_ctx > KV_RING_MAX, KV lives in a ring buffer of
+/// KV_RING_MAX positions; older positions page to NVMe (Phase 3).
+const KV_RING_MAX: usize = 65536;
+const KV_RING_FLAG: u32 = 0x40000000;
+const KV_STAGE_FLAG: u32 = 0x00000000;
+
 fn kvTokenBytes(cfg: *const qwen4.Config) usize {
     return cfg.n_head_kv * ((cfg.head_dim / 32) * 2 + cfg.head_dim);
 }
@@ -465,7 +471,13 @@ pub const MetalEngine = struct {
     buf_idx_k_tmp: *c.MtlBuf,    // [prefill_cap][idx_head_dim] f32
     buf_idx_q_tmp: *c.MtlBuf,    // [prefill_cap][idx_n_head * idx_head_dim] f32
     buf_idx_q_f16: *c.MtlBuf,    // [prefill_cap][idx_n_head * idx_head_dim] f16
-    buf_idx_sel_blks: *c.MtlBuf, // [prefill_cap / 4 + 1][max_sel_blks] u32
+    buf_idx_sel_blks: *c.MtlBuf,
+    buf_pos_row: *c.MtlBuf,
+    buf_kv_stage_k: *c.MtlBuf,
+    buf_kv_stage_v: *c.MtlBuf,
+    kv_paged: bool,
+    kv_ring_size: usize,
+    kv_ring_base: usize, // [prefill_cap / 4 + 1][max_sel_blks] u32
     buf_idx_sel_cnts: *c.MtlBuf, // [prefill_cap / 4 + 1] u32
     idx_max_blocks: usize,
     idx_max_sel_blks: usize,
@@ -870,7 +882,7 @@ pub const MetalEngine = struct {
             const layout = expert_cache.ExpertCache.computeSlotLayout(layer_disk);
             const total_experts = cfg.n_layer * cfg.n_expert;
             // Scale headroom dynamically with Q8_0 KV + QSA Indexer cache + state snapshots so 24K stays lag-free!
-            const kv_total_bytes: usize = cfg.n_qsa_layers * max_ctx * kvTokenBytes(&cfg) * 2;
+            const kv_total_bytes: usize = cfg.n_qsa_layers * @min(max_ctx, KV_RING_MAX) * kvTokenBytes(&cfg) * 2;
             const idx_total_bytes: usize = cfg.n_qsa_layers * max_ctx * cfg.idx_head_dim * 2 +
                 cfg.n_qsa_layers * ((max_ctx + @max(1, cfg.idx_kpool) - 1) / @max(1, cfg.idx_kpool)) * cfg.idx_head_dim * 2;
             const headroom: usize = @as(usize, 950) * 1024 * 1024 + (kv_total_bytes + idx_total_bytes) * 2;
@@ -1028,6 +1040,8 @@ pub const MetalEngine = struct {
             (c.mtl_buf_alloc_private(ctx, x_f16_bytes) orelse return error.MetalBufferAllocFailed)
         else
             try allocZeroed(ctx, 4);
+        const kv_paged = max_ctx > KV_RING_MAX;
+        const kv_alloc_ctx = if (kv_paged) KV_RING_MAX else max_ctx;
         var eng: MetalEngine = .{
             .allocator = allocator,
             .ctx = ctx,
@@ -1110,8 +1124,14 @@ pub const MetalEngine = struct {
             .buf_qsa_v = try allocZeroed(ctx, prefill_cap * kv_dim * 4),
             .buf_qsa_out = try allocZeroed(ctx, prefill_cap * cfg.n_head * cfg.head_dim * 4),
             .buf_qsa_split = try allocZeroed(ctx, cfg.n_head * QSA_MAX_SPLITS * (2 + cfg.head_dim) * 4),
-            .buf_kv_k = try allocZeroed(ctx, cfg.n_qsa_layers * max_ctx * kvTokenBytes(&cfg)),
-            .buf_kv_v = try allocZeroed(ctx, cfg.n_qsa_layers * max_ctx * kvTokenBytes(&cfg)),
+            .buf_kv_k = try allocZeroed(ctx, cfg.n_qsa_layers * (if (max_ctx > KV_RING_MAX) KV_RING_MAX else max_ctx) * kvTokenBytes(&cfg)),
+            .buf_kv_v = try allocZeroed(ctx, cfg.n_qsa_layers * (if (max_ctx > KV_RING_MAX) KV_RING_MAX else max_ctx) * kvTokenBytes(&cfg)),
+            .buf_pos_row = try allocZeroed(ctx, if (max_ctx > KV_RING_MAX) max_ctx * 4 else 4),
+            .buf_kv_stage_k = try allocZeroed(ctx, if (max_ctx > KV_RING_MAX) cfg.n_qsa_layers * 2048 * kvTokenBytes(&cfg) else 4),
+            .buf_kv_stage_v = try allocZeroed(ctx, if (max_ctx > KV_RING_MAX) cfg.n_qsa_layers * 2048 * kvTokenBytes(&cfg) else 4),
+            .kv_paged = kv_paged,
+            .kv_ring_size = kv_alloc_ctx,
+            .kv_ring_base = 0,
             .buf_idx_k_raw = try allocZeroed(ctx, if (has_qsa_indexer) cfg.n_qsa_layers * max_ctx * cfg.idx_head_dim * 2 else 4),
             .buf_idx_k_pooled = try allocZeroed(ctx, if (has_qsa_indexer) cfg.n_qsa_layers * idx_max_blocks * cfg.idx_head_dim * 2 else 4),
             .buf_idx_k_tmp = try allocZeroed(ctx, if (has_qsa_indexer) prefill_cap * cfg.idx_head_dim * 4 else 4),
@@ -1614,7 +1634,7 @@ pub const MetalEngine = struct {
         if (kv_layer_active_bytes > 0) {
             const src_k: [*]const u8 = @ptrCast(c.mtl_buf_contents(self.buf_kv_k));
             const src_v: [*]const u8 = @ptrCast(c.mtl_buf_contents(self.buf_kv_v));
-            const layer_stride = self.max_ctx * kv_row_bytes;
+            const layer_stride = self.kv_ring_size * kv_row_bytes;
             for (0..cfg.n_qsa_layers) |ql| {
                 @memcpy(kv_k[ql * kv_layer_active_bytes ..][0..kv_layer_active_bytes], src_k[ql * layer_stride ..][0..kv_layer_active_bytes]);
                 @memcpy(kv_v[ql * kv_layer_active_bytes ..][0..kv_layer_active_bytes], src_v[ql * layer_stride ..][0..kv_layer_active_bytes]);
@@ -1674,7 +1694,7 @@ pub const MetalEngine = struct {
         if (kv_layer_active_bytes > 0) {
             const dst_k: [*]u8 = @ptrCast(c.mtl_buf_contents(self.buf_kv_k));
             const dst_v: [*]u8 = @ptrCast(c.mtl_buf_contents(self.buf_kv_v));
-            const layer_stride = self.max_ctx * kv_row_bytes;
+            const layer_stride = self.kv_ring_size * kv_row_bytes;
             for (0..cfg.n_qsa_layers) |ql| {
                 @memcpy(dst_k[ql * layer_stride ..][0..kv_layer_active_bytes], snap.kv_k[ql * kv_layer_active_bytes ..][0..kv_layer_active_bytes]);
                 @memcpy(dst_v[ql * layer_stride ..][0..kv_layer_active_bytes], snap.kv_v[ql * kv_layer_active_bytes ..][0..kv_layer_active_bytes]);
@@ -1963,7 +1983,7 @@ pub const MetalEngine = struct {
                 }
             } else {
                 const qsa_idx: u64 = @intCast(cfg.qsa_idx_of_layer[il]);
-                const kv_layer_off = qsa_idx * self.max_ctx * kvTokenBytes(cfg);
+                const kv_layer_off = qsa_idx * self.kv_ring_size * kvTokenBytes(cfg);
                 {
                     const e = c.mtl_enc_begin(self.ctx);
                     self.encodeSgmGemmOpt(e, lg.qsa_wq, self.buf_cur, 0, self.buf_qsa_qfull, 0, self.buf_hc_inject, 0, M_u, 0, 0, 0, true);
@@ -2106,7 +2126,7 @@ pub const MetalEngine = struct {
                 }
             } else {
                 const qsa_idx: u64 = @intCast(cfg.qsa_idx_of_layer[il]);
-                const kv_layer_off = qsa_idx * self.max_ctx * kvTokenBytes(cfg);
+                const kv_layer_off = qsa_idx * self.kv_ring_size * kvTokenBytes(cfg);
                 {
                     const e = c.mtl_enc_begin(self.ctx);
                     self.encodeMatMulBatch(e, lg.qsa_wq, self.buf_cur, 0, self.buf_qsa_qfull, 0, M_u);
@@ -2252,7 +2272,7 @@ pub const MetalEngine = struct {
                 }
             } else {
                 const qsa_idx: u64 = @intCast(cfg.qsa_idx_of_layer[il]);
-                const kv_layer_off = qsa_idx * self.max_ctx * kvTokenBytes(cfg);
+                const kv_layer_off = qsa_idx * self.kv_ring_size * kvTokenBytes(cfg);
                 {
                     const e = c.mtl_enc_begin(self.ctx);
                     self.encodeMatVec(e, lg.qsa_wq, self.buf_cur, 0, self.buf_qsa_qfull, 0);
@@ -2645,7 +2665,7 @@ pub const MetalEngine = struct {
             const qsa_idx: u64 = @intCast(cfg.qsa_idx_of_layer[il]);
             const kv_k_buf = self.buf_kv_k;
             const kv_v_buf = self.buf_kv_v;
-            const kv_layer_off = qsa_idx * self.max_ctx * kvTokenBytes(cfg);
+            const kv_layer_off = qsa_idx * self.kv_ring_size * kvTokenBytes(cfg);
 
             self.encodeQsaIdxUpdateKeys(enc, lg, qsa_idx, pos, 1, false, false);
             const use_sparse = self.encodeQsaIdxSelect(enc, lg, qsa_idx, pos, 1, 1, false, false);
@@ -3241,7 +3261,7 @@ pub const MetalEngine = struct {
             const qsa_idx: u64 = @intCast(cfg.qsa_idx_of_layer[il]);
             const kv_k_buf = self.buf_kv_k;
             const kv_v_buf = self.buf_kv_v;
-            const kv_layer_off = qsa_idx * self.max_ctx * kvTokenBytes(cfg);
+            const kv_layer_off = qsa_idx * self.kv_ring_size * kvTokenBytes(cfg);
 
             self.encodeQsaIdxUpdateKeys(enc, lg, qsa_idx, base_pos, M_u, true, true);
             const use_sparse = self.encodeQsaIdxSelect(enc, lg, qsa_idx, base_pos, M_u, 4, true, true);
@@ -3797,7 +3817,7 @@ pub const MetalEngine = struct {
                 self.encodeMatMulHcCombineBatch(enc, lg.gdn_ssm_out, self.buf_gdn_attn_out, 0, M_u);
             } else {
                 const qsa_idx: u64 = @intCast(cfg.qsa_idx_of_layer[il]);
-                const kv_layer_off = qsa_idx * self.max_ctx * kvTokenBytes(cfg);
+                const kv_layer_off = qsa_idx * self.kv_ring_size * kvTokenBytes(cfg);
 
                 self.encodeQsaIdxUpdateKeys(enc, lg, qsa_idx, base_pos, M_u, false, false);
                 const use_sparse = self.encodeQsaIdxSelect(enc, lg, qsa_idx, base_pos, M_u, 4, false, false);
