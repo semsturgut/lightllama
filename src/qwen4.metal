@@ -4145,6 +4145,7 @@ struct QsaSparseFlashParams {
     uint M;
     uint kpool;        // 4
     uint max_sel_blks; // 512
+    uint kv_ring;      // 0 = no ring (full resident KV)
 };
 
 kernel void k_qsa_attn_sparse_flash(
@@ -4220,7 +4221,8 @@ kernel void k_qsa_attn_sparse_flash(
 
         if (load_k < tile_len) {
             uint pos = sPos[load_k];
-            uint h_off = (pos * p.n_head_kv + kh) * head_bytes;
+            uint kpos = (p.kv_ring > 0) ? (pos % p.kv_ring) : pos;
+            uint h_off = (kpos * p.n_head_kv + kh) * head_bytes;
 
             device const uchar *kp = kv_k + h_off;
             half ks = ((device const half *)kp)[load_sb];
