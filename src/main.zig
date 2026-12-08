@@ -1189,7 +1189,6 @@ pub fn main(init: std.process.Init) !void {
         // - 4-bit (IQ4 on 24GB/48GB+): lively & intelligent Qwen4 sweet spot (`temp=0.60, min_p=0.05, repeat_penalty=1.02`)
         // - 2-bit (IQ2 on 16GB): tighter anti-noise guard (`temp=0.45, min_p=0.05, repeat_penalty=1.05`)
         if (!min_p_explicit) min_p = 0.05;
-        if (!repeat_explicit) repeat_penalty = if (is_iq2_model) 1.05 else 1.02;
         if (!temp_explicit) temp = if (is_iq2_model) 0.45 else 0.60;
         if (effort == .low and think_budget == 0) {
             think_budget = if (host_prof.mem_gib <= 18) 256 else 384;
@@ -1199,8 +1198,9 @@ pub fn main(init: std.process.Init) !void {
             if (think_budget == 0) think_budget = 512;
             if (!temp_explicit) temp = 0.60;
             if (!min_p_explicit) min_p = 0.05;
-            if (!repeat_explicit) repeat_penalty = if (is_iq2_model) 1.05 else 1.02;
         }
+
+        if (!repeat_explicit) repeat_penalty = defaultRepeatPenalty(temp, is_iq2_model);
 
         const t_boot0 = Io.Clock.awake.now(io);
         const th_err = airmind.agent.Theme.detect(2);
@@ -1375,4 +1375,25 @@ fn printUsage(out: *Io.Writer) !void {
         \\  --gpu / --cpu     Select Metal GPU (default on macOS) or pure-Zig CPU backend
         \\
     , .{AIRMIND_VERSION});
+}
+
+fn defaultRepeatPenalty(temperature: f32, is_iq2_model: bool) f32 {
+    if (temperature <= 0) return 1.0;
+    return if (is_iq2_model) 1.05 else 1.02;
+}
+
+test "zero temperature uses unpenalized greedy sampling by default" {
+    const greedy = airmind.sampler.Sampler.init(.{
+        .temperature = 0,
+        .repeat_penalty = defaultRepeatPenalty(0, false),
+    });
+    try std.testing.expect(greedy.isPureGreedy());
+
+    const penalized = airmind.sampler.Sampler.init(.{
+        .temperature = 0,
+        .repeat_penalty = 1.02,
+    });
+    try std.testing.expect(!penalized.isPureGreedy());
+    try std.testing.expectEqual(@as(f32, 1.05), defaultRepeatPenalty(0.45, true));
+    try std.testing.expectEqual(@as(f32, 1.02), defaultRepeatPenalty(0.60, false));
 }

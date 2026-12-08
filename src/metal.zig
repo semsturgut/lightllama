@@ -564,6 +564,15 @@ pub const MetalEngine = struct {
         const base_ptr: [*]u8 = @constCast(shard0.bytes.ptr);
         const working_set: usize = @intCast(c.mtl_recommended_working_set(ctx));
 
+        var mtp_prefix_buf: [32]u8 = undefined;
+        const mtp_prefix = fmt(&mtp_prefix_buf, "blk.{d}.", cfg.n_layer);
+        var mtp_name_buf: [128]u8 = undefined;
+        const mtp_proj_name = fmt(&mtp_name_buf, "blk.{d}.nextn.eh_proj.weight", cfg.n_layer);
+        const enable_mtp = enable_mtp_req and model.getTensor(mtp_proj_name) != null;
+        if (enable_mtp_req and !enable_mtp) {
+            std.log.warn("Native MTP is unavailable: model is missing {s}", .{mtp_proj_name});
+        }
+
         // Measure exact Shard 0 trunk weight size vs dense-only size to auto-detect Streaming 4-bit Expert Cache mode!
         var total_trunk_bytes: usize = 0;
         var dense_pack_bytes: usize = 0;
@@ -573,10 +582,10 @@ pub const MetalEngine = struct {
                 const t = entry.value_ptr.*;
                 if (t.shard_index != 0) continue;
                 if (std.mem.eql(u8, t.name, "token_embd.weight")) continue;
-                if (!enable_mtp_req and std.mem.startsWith(u8, t.name, "blk.40.")) continue;
+                if (!enable_mtp and std.mem.startsWith(u8, t.name, mtp_prefix)) continue;
                 const bs: usize = @intCast(t.byteSize());
                 total_trunk_bytes += bs;
-                const is_moe_exp = !std.mem.startsWith(u8, t.name, "blk.40.") and
+                const is_moe_exp = !std.mem.startsWith(u8, t.name, mtp_prefix) and
                     (std.mem.endsWith(u8, t.name, ".ffn_gate_exps.weight") or
                     std.mem.endsWith(u8, t.name, ".ffn_up_exps.weight") or
                     std.mem.endsWith(u8, t.name, ".ffn_down_exps.weight"));
@@ -596,7 +605,6 @@ pub const MetalEngine = struct {
             0;
         const safe_resident_limit = computeSafeResidentLimit(working_set, kv_est_bytes + idx_est_bytes, prefill_cap_est);
         const stream_mode = (shard0.path != null) and ((cache_mb_override > 0) or (total_trunk_bytes > safe_resident_limit));
-        const enable_mtp = enable_mtp_req and !stream_mode;
 
         var regions: [8]?GpuRegion = @splat(null);
         var n_regions: usize = 0;
@@ -625,7 +633,7 @@ pub const MetalEngine = struct {
             while (tit.next()) |entry| {
                 const t = entry.value_ptr.*;
                 if (t.shard_index != 0) continue;
-                if (!enable_mtp and std.mem.startsWith(u8, t.name, "blk.40.")) continue;
+                if (!enable_mtp and std.mem.startsWith(u8, t.name, mtp_prefix)) continue;
                 if (std.mem.eql(u8, t.name, "token_embd.weight")) continue;
                 if (std.mem.eql(u8, t.name, "output.weight")) continue;
                 const s: usize = @intCast(shard0.data_offset + t.rel_offset);
@@ -689,6 +697,7 @@ pub const MetalEngine = struct {
 
         var loader = TensorLoader{
             .stream_mode = stream_mode,
+            .mtp_prefix = mtp_prefix,
             .regions = regions[0..n_regions],
             .fd_nocache = fd_nocache,
             .buf_dense = buf_dense,
@@ -836,7 +845,7 @@ pub const MetalEngine = struct {
 
         // Load optional native Qwen4 MTP layer (blk.{n_layer}.*, e.g. blk.40.*)
         var mtp_opt: ?MtpGpu = null;
-        if (enable_mtp and model.getTensor(fmt(&nb, "blk.{d}.nextn.eh_proj.weight", cfg.n_layer)) != null) {
+        if (enable_mtp) {
             const il = cfg.n_layer;
             mtp_opt = .{
                 .eh_proj = try mapRegionTensor(model, fmt(&nb, "blk.{d}.nextn.eh_proj.weight", il), &loader),
@@ -4287,7 +4296,11 @@ pub const MetalEngine = struct {
     /// - Low confidence on step 0 (`gap < 1.1`) -> stop at k=1 (don't waste draft+verify on a coin flip!)
     /// - High confidence on step 1 (`gap >= 1.8`, e.g. code syntax/boilerplate) -> extend to k=3 (4 tok/verify!)
     pub fn draftMtpAdaptive(self: *MetalEngine, first_tok: u32, out_draft: []u32, max_k: usize, adaptive: bool) MtpDraftResult {
-        const mtp = &(self.mtp orelse return .{ .n_draft = 0, .gpu_seconds = 0.0 });
+        const mtp = &(self.mtp orelse {
+            std.debug.print("[MTP-DBG] self.mtp is NULL\n", .{});
+            return .{ .n_draft = 0, .gpu_seconds = 0.0 };
+        });
+        std.debug.print("[MTP-DBG] draftMtpAdaptive called: first_tok={d} max_k={d} limit_k={d}\n", .{ first_tok, max_k, @min(out_draft.len, max_k) });
         const limit_k = @min(out_draft.len, max_k);
         if (limit_k == 0) return .{ .n_draft = 0, .gpu_seconds = 0.0 };
         const cfg = &self.cfg;
@@ -4755,6 +4768,7 @@ fn appendF32Tensor(pack: *std.ArrayList(f32), allocator: Allocator, model: *cons
 
 const TensorLoader = struct {
     stream_mode: bool,
+    mtp_prefix: []const u8,
     regions: []const ?GpuRegion,
     fd_nocache: c_int,
     buf_dense: ?*c.MtlBuf,
@@ -4774,7 +4788,7 @@ fn mapRegionTensor(model: *const gguf.GgufModel, name: []const u8, loader: *Tens
     const exp_bytes: u32 = row_bytes * rows;
 
     if (loader.stream_mode) {
-        const is_moe_exp = !std.mem.startsWith(u8, name, "blk.40.") and
+        const is_moe_exp = !std.mem.startsWith(u8, name, loader.mtp_prefix) and
             (std.mem.endsWith(u8, name, ".ffn_gate_exps.weight") or
             std.mem.endsWith(u8, name, ".ffn_up_exps.weight") or
             std.mem.endsWith(u8, name, ".ffn_down_exps.weight"));
