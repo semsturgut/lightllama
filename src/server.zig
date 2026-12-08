@@ -1366,9 +1366,9 @@ pub const Session = struct {
                     if (greedy) {
                         while (n_match < n_draft) : (n_match += 1) {
                             if (br.argmax_ids[n_match] != draft_buf[1 + n_match]) {
-                        if (n_match == 0 and used_mtp_draft) std.debug.print("[MTP-DBG] step0: draft={d} main={d} MISMATCH\n", .{ draft_buf[1 + n_match], br.argmax_ids[n_match] });
-                        break;
-                    }
+                                if (n_match == 0 and used_mtp_draft) std.debug.print("[MTP-DBG] step0: draft={d} main={d} MISMATCH\n", .{ draft_buf[1 + n_match], br.argmax_ids[n_match] });
+                                break;
+                            }
                         }
                         next_after_batch = br.argmax_ids[n_match];
                     } else {
@@ -1395,6 +1395,8 @@ pub const Session = struct {
                         // Restore gen_tokens length; accepted tokens are re-appended cleanly in the emission loop below
                         gen_tokens.shrinkRetainingCapacity(orig_gen_len);
                     }
+
+                    if (used_mtp_draft) std.debug.print("[MTP-DBG] accepted={d}/{d}\n", .{ n_match, n_draft });
 
                     if (used_ngram and use_mtp) {
                         gpu_dec_s += eng.mtpFeedKvBatch(draft_buf[0 .. 1 + n_match], pre_pos);
