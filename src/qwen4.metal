@@ -3805,6 +3805,7 @@ struct QsaIdxStoreParams {
     uint base_pos;
     uint M;
     float eps;
+    uint ring_size; // 0 = no ring (direct indexing)
 };
 
 // Store raw indexer K into FP16 cache and compute pooled block keys for any completed 4-token blocks!
@@ -3818,7 +3819,8 @@ kernel void k_qsa_idx_store_raw(
 ) {
     uint m = tgid;
     if (m >= p.M || tid >= p.idx_dim) return;
-    idx_k_raw[uint64_t(p.base_pos + m) * p.idx_dim + tid] = half(idx_k_in[m * p.idx_dim + tid]);
+    uint pos = (p.ring_size > 0) ? ((p.base_pos + m) % p.ring_size) : (p.base_pos + m);
+    idx_k_raw[uint64_t(pos) * p.idx_dim + tid] = half(idx_k_in[m * p.idx_dim + tid]);
 }
 
 // Pool completed 4-token blocks [first_blk .. first_blk + n_blks - 1]: mean -> RMSNorm -> NeoX RoPE(first_pos)!
@@ -3829,6 +3831,7 @@ struct QsaIdxPoolParams {
     uint rope_dim;  // 64
     uint first_blk;
     float eps;
+    uint ring_size; // 0 = no ring (direct indexing)
 };
 
 kernel void k_qsa_idx_pool_blocks(
@@ -3849,7 +3852,8 @@ kernel void k_qsa_idx_pool_blocks(
 
     float v = 0.0f;
     for (uint m = 0; m < p.kpool; ++m) {
-        v += float(idx_k_raw[uint64_t(first_pos + m) * p.idx_dim + tid]);
+        uint rpos = (p.ring_size > 0) ? ((first_pos + m) % p.ring_size) : (first_pos + m);
+        v += float(idx_k_raw[uint64_t(rpos) * p.idx_dim + tid]);
     }
     v *= (1.0f / float(p.kpool));
 
@@ -4141,6 +4145,7 @@ struct QsaSparseFlashParams {
     uint M;
     uint kpool;        // 4
     uint max_sel_blks; // 512
+    uint kv_ring;      // 0 = no ring (full resident KV)
 };
 
 kernel void k_qsa_attn_sparse_flash(
@@ -4216,7 +4221,8 @@ kernel void k_qsa_attn_sparse_flash(
 
         if (load_k < tile_len) {
             uint pos = sPos[load_k];
-            uint h_off = (pos * p.n_head_kv + kh) * head_bytes;
+            uint kpos = (p.kv_ring > 0) ? (pos % p.kv_ring) : pos;
+            uint h_off = (kpos * p.n_head_kv + kh) * head_bytes;
 
             device const uchar *kp = kv_k + h_off;
             half ks = ((device const half *)kp)[load_sb];
