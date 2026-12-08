@@ -1313,10 +1313,12 @@ pub const Session = struct {
                 var draft_buf: [metal.MAX_BATCH]u32 = undefined;
                 const max_d: usize = @min(@as(usize, metal.MAX_BATCH - 1), max_gen - gen_count);
                 var n_draft: usize = 0;
+                var used_mtp_draft = false;
                 var used_ngram = false;
                 // Zero-RAM N-gram Speculative Decoding: auto-enabled on fast IQ2-sized resident models (<14 GiB)
                 // where forwardBatch(M=3..4) beats M=1; on 19 GiB 4-bit models, require explicit `--spec` to avoid batch regression!
                 const is_iq2_resident = (eng.exp_cache == null) and (eng.total_gpu_bytes < @as(usize, 14) * 1024 * 1024 * 1024);
+                std.debug.print("[SPEC-DBG] exp_cache={any} greedy={any} use_mtp={any} max_d={d} stop_len={d} gen={d}/{d}\n", .{ eng.exp_cache != null, greedy, use_mtp, max_d, max_stop_len, gen_count, max_gen });
                 const can_zero_ram_ngram = ((is_iq2_resident or params.use_spec) and eng.exp_cache == null and max_stop_len == 0 and max_d > 0 and !in_think_budget);
                 if (can_zero_ram_ngram) {
                     const min_ng: usize = if (use_mtp and params.use_spec) 3 else 2;
@@ -1329,6 +1331,7 @@ pub const Session = struct {
                         const mr = eng.draftMtpAdaptive(cur_tok, draft_buf[1 .. 1 + adaptive_max], adaptive_max, params.mtp_k >= 2);
                         gpu_dec_s += mr.gpu_seconds;
                         n_draft = mr.n_draft;
+                        used_mtp_draft = (mr.n_draft > 0);
                     } else if (greedy and params.use_spec and n_ng > 0) {
                         n_draft = n_ng;
                         used_ngram = true;
@@ -1344,6 +1347,7 @@ pub const Session = struct {
                         const mr = eng.draftMtpAdaptive(cur_tok, draft_buf[1 .. 1 + adaptive_max], adaptive_max, params.mtp_k >= 2);
                         gpu_dec_s += mr.gpu_seconds;
                         n_draft = mr.n_draft;
+                        used_mtp_draft = (mr.n_draft > 0);
                     } else if (greedy and n_ng > 0) {
                         n_draft = n_ng;
                         used_ngram = true;
@@ -1361,7 +1365,10 @@ pub const Session = struct {
                     var next_after_batch: u32 = 0;
                     if (greedy) {
                         while (n_match < n_draft) : (n_match += 1) {
-                            if (br.argmax_ids[n_match] != draft_buf[1 + n_match]) break;
+                            if (br.argmax_ids[n_match] != draft_buf[1 + n_match]) {
+                        if (n_match == 0 and used_mtp_draft) std.debug.print("[MTP-DBG] step0: draft={d} main={d} MISMATCH\n", .{ draft_buf[1 + n_match], br.argmax_ids[n_match] });
+                        break;
+                    }
                         }
                         next_after_batch = br.argmax_ids[n_match];
                     } else {

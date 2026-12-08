@@ -4287,7 +4287,11 @@ pub const MetalEngine = struct {
     /// - Low confidence on step 0 (`gap < 1.1`) -> stop at k=1 (don't waste draft+verify on a coin flip!)
     /// - High confidence on step 1 (`gap >= 1.8`, e.g. code syntax/boilerplate) -> extend to k=3 (4 tok/verify!)
     pub fn draftMtpAdaptive(self: *MetalEngine, first_tok: u32, out_draft: []u32, max_k: usize, adaptive: bool) MtpDraftResult {
-        const mtp = &(self.mtp orelse return .{ .n_draft = 0, .gpu_seconds = 0.0 });
+        const mtp = &(self.mtp orelse {
+            std.debug.print("[MTP-DBG] self.mtp is NULL\n", .{});
+            return .{ .n_draft = 0, .gpu_seconds = 0.0 };
+        });
+        std.debug.print("[MTP-DBG] draftMtpAdaptive called: first_tok={d} max_k={d} limit_k={d}\n", .{ first_tok, max_k, @min(out_draft.len, max_k) });
         const limit_k = @min(out_draft.len, max_k);
         if (limit_k == 0) return .{ .n_draft = 0, .gpu_seconds = 0.0 };
         const cfg = &self.cfg;
