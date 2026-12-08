@@ -614,6 +614,9 @@ pub const Session = struct {
     prompt_tokens_snap: std.ArrayList(u32) = .empty,
     prompt_snap: if (builtin.os.tag == .macos) ?metal.MetalEngine.StateSnapshot else ?void = null,
 
+    prompt_logits: std.ArrayList(f32) = .empty,
+    prompt_argmax: u32 = 0,
+
     pub fn init(
         allocator: Allocator,
         model: *const gguf.GgufModel,
@@ -659,6 +662,7 @@ pub const Session = struct {
         self.fed_tokens.deinit(self.allocator);
         self.saved_tokens.deinit(self.allocator);
         self.prompt_tokens_snap.deinit(self.allocator);
+        self.prompt_logits.deinit(self.allocator);
         if (builtin.os.tag == .macos) {
             if (self.saved_snap) |*sn| sn.deinit(self.allocator);
             if (self.prompt_snap) |*sn| sn.deinit(self.allocator);
@@ -739,6 +743,13 @@ pub const Session = struct {
         hasher.update(std.mem.asBytes(&self.cfg.n_embd));
         const has_mtp_flag: u8 = if (builtin.os.tag == .macos and self.use_gpu and self.gpu_eng.?.mtp != null) 1 else 0;
         hasher.update(&.{has_mtp_flag});
+        if (builtin.os.tag == .macos and self.use_gpu) {
+            const eng = &self.gpu_eng.?;
+            // A wrapped raw index snapshot uses physical ring order.
+            if (eng.has_qsa_indexer and prefix_ids.len > eng.idx_raw_ring_size) {
+                hasher.update(std.mem.asBytes(&eng.idx_raw_ring_size));
+            }
+        }
         hasher.update(std.mem.sliceAsBytes(prefix_ids));
         return hasher.final();
     }
@@ -818,6 +829,7 @@ pub const Session = struct {
     ///   - L2 (repo-level prefix including `<env>` + leading `<system-reminder>`): ~9,900 tok, makes cold-start "hello" instant!
     pub fn ensureServePrefixCached(self: *Session, io: Io, prompt_str: []const u8, full_prompt_ids: []const u32) !bool {
         if (builtin.os.tag != .macos or !self.use_gpu or self.model_fp == 0) return false;
+        if (self.hasExactPromptSnapshot(full_prompt_ids)) return false;
         const cut_l1 = findStaticSystemPrefixEnd(prompt_str) orelse return false;
         if (cut_l1 < 1024) return false; // only worth disk-caching substantial system+tool prompts (~500+ tok)
 
@@ -916,14 +928,7 @@ pub const Session = struct {
         self.reset();
         const t0 = Io.Clock.awake.now(io);
 
-        // Compute exact 64-bit cache key over (model_fp, cfg dims, mtp flag, prefix_ids)
-        var hasher = std.hash.Wyhash.init(model_fp);
-        hasher.update(std.mem.asBytes(&self.cfg.n_layer));
-        hasher.update(std.mem.asBytes(&self.cfg.n_embd));
-        const has_mtp_flag: u8 = if (builtin.os.tag == .macos and self.use_gpu and self.gpu_eng.?.mtp != null) 1 else 0;
-        hasher.update(&.{has_mtp_flag});
-        hasher.update(std.mem.sliceAsBytes(prefix_ids));
-        const fp = hasher.final();
+        const fp = self.computePrefixCacheKey(prefix_ids, model_fp);
 
         var path_buf: [128]u8 = undefined;
         const cache_path = try std.fmt.bufPrint(&path_buf, "/tmp/airmind_prefix_{x:0>16}.zqs", .{fp});
@@ -1023,6 +1028,13 @@ pub const Session = struct {
         self.fed_tokens.clearRetainingCapacity();
     }
 
+    fn hasExactPromptSnapshot(self: *const Session, tokens: []const u32) bool {
+        if (builtin.os.tag != .macos or !self.use_gpu) return false;
+        return self.enable_snapshots and self.prompt_snap != null and
+            self.gpu_eng.?.embed_override == null and self.prompt_logits.items.len == self.cfg.n_vocab and
+            std.mem.eql(u32, self.prompt_tokens_snap.items, tokens);
+    }
+
     /// Generate completion for `full_prompt_ids`, automatically reusing cached prefix state
     /// when `self.fed_tokens` is a strict prefix of `full_prompt_ids`!
     /// Invokes `onChunk(ctx, utf8_bytes)` for each valid UTF-8 piece as it is generated.
@@ -1045,12 +1057,13 @@ pub const Session = struct {
         // Because GDN recurrent state cannot rewind to an arbitrary earlier prefix without replay,
         // we reuse state iff ALL of `self.fed_tokens` match the prefix of `full_prompt_ids`
         // AND there is at least 1 new prompt token to feed (so we obtain logits for the last prompt token).
-        const can_reuse = (self.fed_tokens.items.len > 0) and
+        const exact_prompt_hit = self.hasExactPromptSnapshot(full_prompt_ids);
+        const can_reuse = !exact_prompt_hit and (self.fed_tokens.items.len > 0) and
             (self.fed_tokens.items.len < full_prompt_ids.len) and
             std.mem.eql(u32, self.fed_tokens.items, full_prompt_ids[0..self.fed_tokens.items.len]);
 
         if (!can_reuse) {
-            const can_restore_saved = (builtin.os.tag == .macos and self.use_gpu) and
+            const can_restore_saved = !exact_prompt_hit and (builtin.os.tag == .macos and self.use_gpu) and
                 (self.saved_snap != null) and
                 (self.saved_tokens.items.len > 0) and
                 (self.saved_tokens.items.len < full_prompt_ids.len) and
@@ -1058,8 +1071,9 @@ pub const Session = struct {
             const can_restore_prompt = (builtin.os.tag == .macos and self.use_gpu) and
                 (self.prompt_snap != null) and
                 (self.prompt_tokens_snap.items.len > 0) and
-                (self.prompt_tokens_snap.items.len < full_prompt_ids.len) and
-                std.mem.eql(u32, self.prompt_tokens_snap.items, full_prompt_ids[0..self.prompt_tokens_snap.items.len]);
+                (exact_prompt_hit or
+                    (self.prompt_tokens_snap.items.len < full_prompt_ids.len and
+                        std.mem.eql(u32, self.prompt_tokens_snap.items, full_prompt_ids[0..self.prompt_tokens_snap.items.len])));
 
             if (self.enable_snapshots and builtin.os.tag == .macos and self.use_gpu) {
                 const eng = &self.gpu_eng.?;
@@ -1172,8 +1186,8 @@ pub const Session = struct {
         if (builtin.os.tag == .macos and self.use_gpu) {
             const eng = &self.gpu_eng.?;
             const t0 = Io.Clock.awake.now(io);
-            var first_next_id: u32 = 0;
-            var last_logits: []const f32 = &.{};
+            var first_next_id: u32 = if (new_prompt.len == 0) self.prompt_argmax else 0;
+            var last_logits: []const f32 = if (new_prompt.len == 0) self.prompt_logits.items else &.{};
             var gpu_prefill_s: f64 = 0.0;
 
             // Native blk.40 MTP works for BOTH greedy (temp=0) AND sampling (temp>0 via exact Leviathan verification)!
@@ -1192,7 +1206,7 @@ pub const Session = struct {
                 const is_last = (p_off + chunk == new_prompt.len);
                 const abs_off = start_idx + p_off;
                 if (chunk == 1) {
-                    const st = try eng.forwardToken(new_prompt[p_off], is_last, is_last and greedy);
+                    const st = try eng.forwardToken(new_prompt[p_off], is_last, is_last and (greedy or self.enable_snapshots));
                     gpu_prefill_s += st.gpu_seconds;
                     if (use_mtp) {
                         if (abs_off > 0) gpu_prefill_s += eng.mtpFeedKv(new_prompt[p_off], 0, abs_off - 1);
@@ -1243,12 +1257,23 @@ pub const Session = struct {
             stats.prefill_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
             stats.prefill_gpu_ms = gpu_prefill_s * 1000.0;
 
-            // Checkpoint the pre-decode state for the active long conversation (>= 1024 tok) in `serve` mode!
-            if (self.enable_snapshots and (self.fed_tokens.items.len >= 1024 or (self.fed_tokens.items.len >= 512 and self.fed_tokens.items.len >= self.prompt_tokens_snap.items.len))) {
+            // Keep raw logits with the checkpoint so exact retries can sample with fresh request settings.
+            if (self.enable_snapshots and new_prompt.len > 0 and
+                (self.fed_tokens.items.len >= 1024 or
+                    (self.fed_tokens.items.len >= 512 and self.fed_tokens.items.len >= self.prompt_tokens_snap.items.len)))
+            {
+                try self.prompt_tokens_snap.ensureTotalCapacity(self.allocator, self.fed_tokens.items.len);
+                try self.prompt_logits.ensureTotalCapacity(self.allocator, last_logits.len);
                 if (self.prompt_snap) |*old| old.deinit(self.allocator);
+                self.prompt_snap = null;
                 self.prompt_snap = try eng.saveSnapshot(self.allocator);
                 self.prompt_tokens_snap.clearRetainingCapacity();
-                try self.prompt_tokens_snap.appendSlice(self.allocator, self.fed_tokens.items);
+                self.prompt_tokens_snap.appendSliceAssumeCapacity(self.fed_tokens.items);
+                self.prompt_logits.clearRetainingCapacity();
+                if (eng.embed_override == null) {
+                    self.prompt_logits.appendSliceAssumeCapacity(last_logits);
+                    self.prompt_argmax = first_next_id;
+                }
             }
 
             const t_dec0 = Io.Clock.awake.now(io);

@@ -1440,7 +1440,7 @@ pub const MetalEngine = struct {
         gdn_ssm_state: []u8,
         kv_k: []u8, // compact Q8_0: [n_qsa_layers][pos][kv_row_bytes]
         kv_v: []u8,
-        idx_k_raw: []u8 = &.{},    // [n_qsa_layers][pos][idx_head_dim * 2] f16
+        idx_k_raw: []u8 = &.{},    // [n_qsa_layers][min(pos, raw ring size)][idx_head_dim * 2] f16
         idx_k_pooled: []u8 = &.{}, // [n_qsa_layers][n_complete][idx_head_dim * 2] f16
         mtp_kv_k: []u8 = &.{}, // optional blk.40 MTP Q8_0 KV: [pos][kv_row_bytes]
         mtp_kv_v: []u8 = &.{},
@@ -1630,7 +1630,7 @@ pub const MetalEngine = struct {
         errdefer if (mtp_h.len > 0) allocator.free(mtp_h);
 
         const idx_row_bytes: usize = cfg.idx_head_dim * 2;
-        const idx_raw_layer_bytes: usize = if (self.has_qsa_indexer) pos * idx_row_bytes else 0;
+        const idx_raw_layer_bytes: usize = if (self.has_qsa_indexer) @min(pos, self.idx_raw_ring_size) * idx_row_bytes else 0;
         const idx_n_complete: usize = if (self.has_qsa_indexer) pos / cfg.idx_kpool else 0;
         const idx_pool_layer_bytes: usize = if (self.has_qsa_indexer) idx_n_complete * idx_row_bytes else 0;
         const idx_k_raw: []u8 = if (idx_raw_layer_bytes > 0) try allocator.alloc(u8, cfg.n_qsa_layers * idx_raw_layer_bytes) else &.{};
@@ -1713,7 +1713,7 @@ pub const MetalEngine = struct {
             }
             if (self.has_qsa_indexer) {
                 const idx_row_bytes: usize = cfg.idx_head_dim * 2;
-                const idx_raw_layer_bytes: usize = pos * idx_row_bytes;
+                const idx_raw_layer_bytes: usize = @min(pos, self.idx_raw_ring_size) * idx_row_bytes;
                 if (snap.idx_k_raw.len == cfg.n_qsa_layers * idx_raw_layer_bytes and idx_raw_layer_bytes > 0) {
                     const dst_ir: [*]u8 = @ptrCast(c.mtl_buf_contents(self.buf_idx_k_raw));
                     const ir_stride = self.idx_raw_ring_size * idx_row_bytes;
