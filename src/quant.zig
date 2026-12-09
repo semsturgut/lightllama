@@ -52,6 +52,9 @@ pub fn dequantizeRow(ggml_type: GgmlType, src: []const u8, dst: []f32) void {
         .iq2_xs => dequantIQ2_XS(src, dst),
         .iq2_s => dequantIQ2_S(src, dst),
         .iq3_xxs => dequantIQ3_XXS(src, dst),
+        .iq1_s => dequantMixedIQ(.iq1_s, src, dst),
+        .iq1_m => dequantMixedIQ(.iq1_m, src, dst),
+        .iq3_s => dequantMixedIQ(.iq3_s, src, dst),
         .iq4_xs => dequantIQ4_XS(src, dst),
         else => @panic("unsupported ggml_type in dequantizeRow"),
     }
@@ -73,9 +76,81 @@ pub fn vecDotF32(ggml_type: GgmlType, weight_row: []const u8, x: []const f32) f3
         .iq2_xs => dotIQ2_XS(weight_row, x),
         .iq2_s => dotIQ2_S(weight_row, x),
         .iq3_xxs => dotIQ3_XXS(weight_row, x),
+        .iq1_s => dotMixedIQ(.iq1_s, weight_row, x),
+        .iq1_m => dotMixedIQ(.iq1_m, weight_row, x),
+        .iq3_s => dotMixedIQ(.iq3_s, weight_row, x),
         .iq4_xs => dotIQ4_XS(weight_row, x),
         else => @panic("unsupported ggml_type in vecDotF32"),
     };
+}
+
+// GGML IQ1_S, IQ1_M and IQ3_S block layouts (ggml-quants.c, MIT).
+inline fn decodeMixedGroup(comptime gt: GgmlType, b: []const u8, sub: usize, group: usize) Vec8 {
+    var out: [8]f32 = undefined;
+    if (gt == .iq3_s) {
+        const high: usize = b[66 + sub];
+        const i = 2 + sub * 8 + group * 2;
+        const low = tables.iq3s_grid[@as(usize, b[i]) | (((high >> @intCast(group * 2)) & 1) << 8)];
+        const upper = tables.iq3s_grid[@as(usize, b[i + 1]) | (((high >> @intCast(group * 2 + 1)) & 1) << 8)];
+        const scale = (b[106 + sub / 2] >> @as(u3, @intCast(4 * (sub & 1)))) & 15;
+        const d = readF16(b, 0) * @as(f32, @floatFromInt(1 + 2 * @as(u16, scale)));
+        const signs = b[74 + sub * 4 + group];
+        inline for (0..4) |j| {
+            out[j] = d * @as(f32, @floatFromInt(@as(u8, @truncate(low >> (8 * j))))) *
+                @as(f32, if (signs & (1 << j) == 0) 1 else -1);
+            out[4 + j] = d * @as(f32, @floatFromInt(@as(u8, @truncate(upper >> (8 * j))))) *
+                @as(f32, if (signs & (16 << j) == 0) 1 else -1);
+        }
+        return out;
+    }
+
+    const idx: usize, const d: f32, const negative: bool = if (gt == .iq1_s) blk: {
+        const high = readU16LE(b, 34 + 2 * sub);
+        break :blk .{
+            @as(usize, b[2 + 4 * sub + group]) | ((@as(usize, high >> @intCast(3 * group)) & 7) << 8),
+            readF16(b, 0) * @as(f32, @floatFromInt(1 + 2 * ((high >> 12) & 7))),
+            high & 0x8000 != 0,
+        };
+    } else blk: {
+        const base = (readU16LE(b, 48) >> 12) | ((readU16LE(b, 50) >> 8) & 0xf0) |
+            ((readU16LE(b, 52) >> 4) & 0xf00) | (readU16LE(b, 54) & 0xf000);
+        const scale_word = readU16LE(b, 48 + 2 * (sub / 2));
+        const scale = (scale_word >> @as(u4, @intCast(6 * (sub & 1) + 3 * (group / 2)))) & 7;
+        const high = b[32 + 2 * sub + group / 2] >> @as(u3, @intCast(4 * (group & 1)));
+        break :blk .{
+            @as(usize, b[4 * sub + group]) | (@as(usize, high & 7) << 8),
+            @as(f32, @floatCast(@as(f16, @bitCast(base)))) * @as(f32, @floatFromInt(1 + 2 * scale)),
+            high & 8 != 0,
+        };
+    };
+    const raw: [8]i8 = @bitCast(std.mem.nativeToLittle(u64, tables.iq1s_grid[idx]));
+    const delta: f32 = if (negative) -0.125 else 0.125;
+    inline for (0..8) |j| out[j] = d * (@as(f32, @floatFromInt(raw[j])) + delta);
+    return out;
+}
+
+fn dequantMixedIQ(comptime gt: GgmlType, src: []const u8, dst: []f32) void {
+    const stride: usize = @intCast(gt.typeSize());
+    for (0..dst.len / 256) |block| {
+        const b = src[block * stride ..][0..stride];
+        for (0..8) |sub| for (0..4) |group| {
+            const out: [8]f32 = decodeMixedGroup(gt, b, sub, group);
+            dst[block * 256 + sub * 32 + group * 8 ..][0..8].* = out;
+        };
+    }
+}
+
+fn dotMixedIQ(comptime gt: GgmlType, src: []const u8, x: []const f32) f32 {
+    const stride: usize = @intCast(gt.typeSize());
+    var sum: Vec8 = @splat(0);
+    for (0..x.len / 256) |block| {
+        const b = src[block * stride ..][0..stride];
+        for (0..8) |sub| for (0..4) |group| {
+            const v: Vec8 = x[block * 256 + sub * 32 + group * 8 ..][0..8].*;
+            sum += decodeMixedGroup(gt, b, sub, group) * v;
+        };
+    }
+    return @reduce(.Add, sum);
 }
 
 // ---------- F32 / F16 / BF16 ----------

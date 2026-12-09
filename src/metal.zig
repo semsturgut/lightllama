@@ -92,6 +92,8 @@ const QuantTablesC = extern struct {
     iq3xxs_grid: [256]u32,
     ksigns_iq2xs: [128]u8,
     kvalues_iq4nl: [16]i8,
+    iq1s_grid: [2048]u64,
+    iq3s_grid: [512]u32,
 };
 
 const MatVecParams = extern struct { cols: u32, rows: u32, row_bytes: u32, ggml_type: u32 };
@@ -706,6 +708,8 @@ pub const MetalEngine = struct {
             .iq3xxs_grid = tables.iq3xxs_grid,
             .ksigns_iq2xs = tables.ksigns_iq2xs,
             .kvalues_iq4nl = tables.kvalues_iq4nl,
+            .iq1s_grid = tables.iq1s_grid,
+            .iq3s_grid = tables.iq3s_grid,
         };
 
         // CPU-resident token_embd.weight & per_layer_token_embd.weight
@@ -5002,7 +5006,7 @@ const TensorLoader = struct {
 
 pub fn isSupportedGpuQuant(gt: gguf.GgmlType) bool {
     return switch (gt) {
-        .f32, .f16, .bf16, .q4_0, .q4_1, .q8_0, .q4_k, .q5_k, .q6_k, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq4_nl, .iq2_s, .iq4_xs => true,
+        .f32, .f16, .bf16, .q4_0, .q4_1, .q8_0, .q4_k, .q5_k, .q6_k, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq4_nl, .iq2_s, .iq4_xs, .iq1_s, .iq1_m, .iq3_s => true,
         else => false,
     };
 }

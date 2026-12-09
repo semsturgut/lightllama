@@ -16,6 +16,8 @@ struct QuantTables {
     uint32_t iq3xxs_grid[256];
     uchar    ksigns_iq2xs[128];
     char     kvalues_iq4nl[16];
+    uint64_t iq1s_grid[2048];
+    uint32_t iq3s_grid[512];
 };
 
 constant constexpr half IQ4NL_LUT[16] = { -127.0h, -104.0h, -83.0h, -65.0h, -49.0h, -35.0h, -22.0h, -10.0h, 1.0h, 13.0h, 25.0h, 38.0h, 53.0h, 69.0h, 89.0h, 113.0h };
@@ -377,6 +379,72 @@ inline float sub32_iq4_nl(device const uchar *row, uint idx, thread const float4
     return d * acc;
 }
 
+// GGML IQ1_S, IQ1_M and IQ3_S layouts (ggml-quants.c, MIT).
+// A group consists of eight consecutive values within a 32-value sub-block.
+struct IQuantGroup {
+    float4 lo;
+    float4 hi;
+};
+
+inline IQuantGroup decode_iq_group(uint type, device const uchar *row, uint sub,
+                                   uint group, constant QuantTables &tbl) {
+    uint block = sub >> 3;
+    uint index = sub & 7;
+    if (type == 21) {
+        device const uchar *b = row + block * 110;
+        device const uchar *qs = b + 2 + index * 8 + group * 2;
+        uchar high = b[66 + index];
+        uchar signs = b[74 + index * 4 + group];
+        uint g0 = tbl.iq3s_grid[uint(qs[0]) | (((uint(high) >> (2 * group)) & 1) << 8)];
+        uint g1 = tbl.iq3s_grid[uint(qs[1]) | (((uint(high) >> (2 * group + 1)) & 1) << 8)];
+        uint scale = (uint(b[106 + index / 2]) >> (4 * (index & 1))) & 15;
+        float d = rd_f16(b) * float(1 + 2 * scale);
+        float4 lo = float4(as_type<uchar4>(g0)) * d;
+        float4 hi = float4(as_type<uchar4>(g1)) * d;
+        const uchar4 mask = uchar4(1, 2, 4, 8);
+        return {select(lo, -lo, (uchar4(signs) & mask) != 0),
+                select(hi, -hi, (uchar4(signs >> 4) & mask) != 0)};
+    }
+
+    uint grid_index;
+    float scale, delta;
+    if (type == 19) {
+        device const uchar *b = row + block * 50;
+        uint high = rd_u16(b + 34 + 2 * index);
+        grid_index = uint(b[2 + 4 * index + group]) | (((high >> (3 * group)) & 7) << 8);
+        scale = rd_f16(b) * float(1 + 2 * ((high >> 12) & 7));
+        delta = (high & 0x8000) != 0 ? -0.125f : 0.125f;
+    } else {
+        device const uchar *b = row + block * 56;
+        device const uchar *scales = b + 48;
+        ushort sc0 = rd_u16(scales);
+        ushort sc1 = rd_u16(scales + 2);
+        ushort sc2 = rd_u16(scales + 4);
+        ushort sc3 = rd_u16(scales + 6);
+        ushort bits = ushort((sc0 >> 12) | ((sc1 >> 8) & 0x00f0) |
+                             ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000));
+        uint high = (uint(b[32 + 2 * index + group / 2]) >> (4 * (group & 1))) & 15;
+        uint subgroup_scale = (uint(rd_u16(scales + 2 * (index / 2))) >>
+                              (6 * (index & 1) + 3 * (group / 2))) & 7;
+        grid_index = uint(b[4 * index + group]) | ((high & 7) << 8);
+        scale = float(as_type<half>(bits)) * float(1 + 2 * subgroup_scale);
+        delta = (high & 8) != 0 ? -0.125f : 0.125f;
+    }
+    uint64_t grid = tbl.iq1s_grid[grid_index];
+    return {(float4(as_type<char4>(uint(grid))) + delta) * scale,
+            (float4(as_type<char4>(uint(grid >> 32))) + delta) * scale};
+}
+
+inline float sub32_iq_mixed(uint type, device const uchar *row, uint idx,
+                           thread const float4 xv[8], constant QuantTables &tbl) {
+    float acc = 0.0f;
+    for (uint g = 0; g < 4; ++g) {
+        IQuantGroup w = decode_iq_group(type, row, idx, g, tbl);
+        acc += dot(w.lo, xv[2 * g]) + dot(w.hi, xv[2 * g + 1]);
+    }
+    return acc;
+}
+
 inline float sub32_const(uint ggml_type, device const uchar *row, uint idx, thread const float4 xv[8], float sx, constant QuantTables &tbl) {
     if (ggml_type == 0)  return sub32_f32(row, idx, xv);
     if (ggml_type == 1)  return sub32_f16(row, idx, xv);
@@ -393,6 +461,7 @@ inline float sub32_const(uint ggml_type, device const uchar *row, uint idx, thre
     if (ggml_type == 22) return sub32_iq2_s(row, idx, xv, tbl);
     if (ggml_type == 23) return sub32_iq4_xs(row, idx, xv, tbl);
     if (ggml_type == 30) return sub32_bf16(row, idx, xv);
+    if (ggml_type == 19 || ggml_type == 21 || ggml_type == 29) return sub32_iq_mixed(ggml_type, row, idx, xv, tbl);
     return 0.0f;
 }
 
